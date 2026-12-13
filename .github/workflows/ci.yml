@@ -1,0 +1,115 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backend:
+    name: Backend · Java 21
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: jdbc:postgresql://localhost:5432/netscope_test
+      DATABASE_USER: netscope
+      DATABASE_PASSWORD: ci-only-database-password
+      NETSCOPE_POSTGRES_TESTS: 'true'
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: netscope_test
+          POSTGRES_USER: netscope
+          POSTGRES_PASSWORD: ci-only-database-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U netscope -d netscope_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Configure disposable integration administrator
+        shell: bash
+        run: |
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "NETSCOPE_TEST_ADMIN_USERNAME=netscope-ci-admin" >> "$GITHUB_ENV"
+          echo "NETSCOPE_TEST_ADMIN_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "NETSCOPE_ADMIN_USERNAME=netscope-ci-admin" >> "$GITHUB_ENV"
+          echo "NETSCOPE_ADMIN_PASSWORD=$password" >> "$GITHUB_ENV"
+      - name: Install frontend for proxy smoke test
+        run: npm ci
+        working-directory: frontend
+      - name: Verify backend
+        shell: bash
+        run: |
+          set +e
+          mvn -B -f backend/pom.xml clean verify > "$RUNNER_TEMP/backend-verify.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/backend-verify.log"
+          if [ "$result" -ne 0 ]; then
+            details=$(tail -c 2500 "$RUNNER_TEMP/backend-verify.log" | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')
+            echo "::error title=Backend Maven verification details::$details"
+          fi
+          exit "$result"
+      - name: Verify browser-style auth against backend and Vite proxy
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -jar backend/target/netscope-1.0.0.jar > "$RUNNER_TEMP/netscope-backend.log" 2>&1 &
+          backend_pid=$!
+          npm --prefix frontend run dev -- --host 0.0.0.0 --port 5173 > "$RUNNER_TEMP/netscope-vite.log" 2>&1 &
+          vite_pid=$!
+          cleanup() {
+            kill "$vite_pid" "$backend_pid" 2>/dev/null || true
+            wait "$vite_pid" "$backend_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          node frontend/scripts/auth-smoke.mjs
+  frontend:
+    name: Frontend · Node 22
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run typecheck
+        working-directory: frontend
+      - run: npm test -- --reporter=dot
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+  containers:
+    name: Container builds
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose configuration
+        env:
+          DATABASE_PASSWORD: ci-config-only-db-password
+          NETSCOPE_ADMIN_USERNAME: ci-config-only-admin
+          NETSCOPE_ADMIN_PASSWORD: ci-config-only-bootstrap-password
+        run: docker compose config --quiet
+      - name: Build backend image
+        run: docker build -t netscope-backend:ci ./backend
+      - name: Build frontend image
+        run: docker build -t netscope-frontend:ci ./frontend
